@@ -1,15 +1,14 @@
 """Exercise the EP64 batch sweep on CPU with the native launches stubbed."""
 
 import ast
+from collections import Counter
 from contextlib import redirect_stdout
 import importlib.util
-import os
 from io import StringIO
 from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -20,10 +19,22 @@ spec.loader.exec_module(policy)
 
 
 class FlashCombinePolicyTests(unittest.TestCase):
-    def test_matrix_allocates_and_prepares_each_workspace_once(self):
+    def test_rank_topology(self):
+        path = TEST_DIR.parent / 'deep_gemm/mega/inference.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_urma_rank_hosts')
+        scope = dict(Counter=Counter)
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), 'exec'), scope)
+        rank_hosts = scope['_urma_rank_hosts']
+        self.assertEqual(rank_hosts(['local'] * 8), [])
+        self.assertEqual(rank_hosts([42, 17] * 8), [0, 1] * 8)
+        self.assertIsNone(rank_hosts(['local'] * 16))
+        self.assertIsNone(rank_hosts([0] * 7 + [1] * 9))
+
+    def test_ll_matrix_reuses_one_v0_workspace(self):
         source = (TEST_DIR / 'test_mega_moe.py').read_text(encoding='utf-8')
         main = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == 'test')
-        roots, observed, prepared = [], [], []
+        roots, observed = [], []
         group = object()
 
         class Buffer:
@@ -36,11 +47,6 @@ class FlashCombinePolicyTests(unittest.TestCase):
                     self.port_ids = union_port_ids
                 else:
                     assert base.capacity >= capacity
-
-            def prepare_combine_urma(self, hosts):
-                prepared.append((self.sync, tuple(hosts)))
-                if self.sync:
-                    assert self.port_ids == hosts
 
             def destroy(self):
                 pass
@@ -69,7 +75,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
             torch=SimpleNamespace(npu=SimpleNamespace(empty_cache=lambda: None)),
             groupby=groupby, MegaMoECase=Case, dist_print=lambda *args, **kwargs: None,
             benchmark=lambda case, *args, **kwargs: observed.append(
-                (case.tokens, case.buffer.sync, case.combine_urma)))
+                (case.tokens, case.buffer.sync, kwargs["low_latency"])))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
             num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None,
@@ -78,13 +84,10 @@ class FlashCombinePolicyTests(unittest.TestCase):
             skip_baseline_timing=True, measure_timer=False,
             configs=[((5120, 2304), 384, 6, bs, 1, None, 10.0) for bs in (32, 64, 128, 256, 512, 1024)])
         scope['torch'].bf16 = object()
-        with patch.dict(os.environ):
-            os.environ.pop('DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS', None)
-            with redirect_stdout(StringIO()):
-                scope['test'](0, args)
+        with redirect_stdout(StringIO()):
+            scope['test'](0, args)
         self.assertEqual(roots, [(None, 1024)])
-        self.assertFalse(prepared)  # No host-side per-BS registration in the sweep.
-        self.assertEqual(observed, [(bs, None, None) for bs in (32, 64, 128, 256, 512, 1024)])
+        self.assertEqual(observed, [(bs, None, True) for bs in (32, 64, 128, 256, 512, 1024)])
 
     def test_default_is_limited_to_the_supported_shape(self):
         flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,

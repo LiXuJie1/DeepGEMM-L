@@ -10,7 +10,7 @@ using deep_gemm::kNumAICores;
 
 // Both device specializations consume views created by the same registered workspace.
 constexpr layout::Workspace auto_space(layout::PodUnionSync mode) {
-    return layout::Workspace{{64, 384, 1, 1024, 6, 5120, 2304, mode, true}};
+    return layout::Workspace{{64, 384, 1, 1024, 6, 5120, 2304, mode, false, true}};
 }
 constexpr auto auto_root = auto_space(layout::PodUnionSync::kAuto);
 constexpr auto auto_v0 = auto_space(layout::PodUnionSync::kOff);
@@ -32,6 +32,24 @@ constexpr layout::Workspace kV4Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layou
 constexpr layout::Workspace kV5Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV5}};
 static_assert(kV5Workspace.progress.blocks.offset == kV4Workspace.progress.blocks.offset);
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
+// The target and speculative draft share one registered allocation in EP64 decode.
+template <bool NativeA4>
+constexpr bool check_shared_combine_layout() {
+    constexpr layout::Workspace target{{64, 384, 1, 1024, 6, 5120, 2304, layout::PodUnionSync::kOff, NativeA4}};
+    constexpr layout::Workspace draft{{64, 128, 1, 1024, 3, 5120, 2304, layout::PodUnionSync::kOff, NativeA4},
+                                      target.num_max_progress_blocks, target.combine_geometry};
+    constexpr auto combine_end = target.combine_input.offset + 2 * target.combine_bank_elems * sizeof(uint16_t);
+    static_assert(draft.combine_input.offset == target.combine_input.offset);
+    static_assert(draft.combine_bank_elems == target.combine_bank_elems);
+    static_assert(draft.input.acts.data.offset >= combine_end && draft.shared_output.offset >= combine_end);
+    static_assert(target.input.acts.data.offset >= combine_end && target.shared_output.offset >= combine_end);
+    static_assert(draft.x_A4.offset >= combine_end && draft.x_A4_sf.offset >= combine_end);
+    static_assert(target.x_A4.offset >= combine_end && target.x_A4_sf.offset >= combine_end);
+    return draft.num_aligned_bytes <= target.num_aligned_bytes;
+}
+static_assert(check_shared_combine_layout<false>());
+static_assert(check_shared_combine_layout<true>());
+
 constexpr layout::Workspace kEP32Workspace{
     {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};
 static_assert(kV2Workspace.num_max_progress_blocks == kWorkspace.num_max_progress_blocks);

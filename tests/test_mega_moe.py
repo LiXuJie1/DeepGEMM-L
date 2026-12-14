@@ -186,7 +186,7 @@ class MegaMoECase:
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None,
                   combine_urma=None, before_launch=None):
         if combine_urma is None:
-            combine_urma = self.combine_urma
+            combine_urma = getattr(self, 'combine_urma', None)
         if combine_urma and low_latency is None:
             low_latency = True
         if self.clock_align is not None and before_launch is None:
@@ -282,7 +282,7 @@ def check_correctness(case, num_runs, low_latency=None):
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
                                               low_latency=low_latency)
                 check_output(output, unnormalized, case.rms_weight, case.rms_eps)
-            if low_latency is None and not case.combine_urma and seed_offset == 0:
+            if low_latency is None and not case.combine_urma and buffer.group.size() in (8, 16, 32, 64) and seed_offset == 0:
                 if case.y.size(0) <= 4096:
                     for mode in (True, False):
                         alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode)
@@ -370,7 +370,18 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
 
-    timer = allocate_timer(torch.device('npu')) if args.profile_timer or args.timer_dir is not None else None
+    def buffer_key(config):
+        (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
+        capacity = max(tokens, 1) if capacity is None else capacity
+        num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
+            num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared)[0]
+        return num_bytes, capacity, experts, topk, shared
+
+    (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
+    base = deep_gemm.SymmBuffer(
+        group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
+        num_shared_experts=shared)
+    timer = allocate_timer(base.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
@@ -378,9 +389,7 @@ def test(local_rank, args):
         (hidden, intermediate_hidden), num_experts, num_topk, shared, capacity, clamp = model
         configs = list(configs)
         num_max_tokens = capacity if capacity is not None else max(1, max(config[3] for config in configs))
-        base = deep_gemm.SymmBuffer(group, num_experts, num_max_tokens, num_topk, hidden, intermediate_hidden,
-                                   num_shared_experts=shared)
-        # All BS views of this model share one layout and one set of URMA channels.
+        # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
                            activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
                            base=base, routing=args.routing,
@@ -408,7 +417,7 @@ def test(local_rank, args):
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
                     if (not args.skip_correctness and args.low_latency is None
-                            and not case.combine_urma and config[3] <= 4096):
+                            and num_ranks in (8, 16, 32, 64) and config[3] <= 4096):
                         case.run_fused(low_latency=True)
                         case.run_fused(low_latency=False)
             finally:
@@ -476,10 +485,10 @@ def test(local_rank, args):
                     dist.barrier(group)
         finally:
             case.destroy()
-            base.destroy()
             del case
             # DeepEP allocates via ACL, which cannot reclaim PyTorch's cached memory
             torch.npu.empty_cache()
+    base.destroy()
     dist.destroy_process_group()
 
 

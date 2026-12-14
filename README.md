@@ -1,5 +1,7 @@
 # DeepGEMM Ascend
 
+**本分支的 POD wheel：** `setup.py` 构建 `deep_gemm_pod`，只包含 MegaMHC、MegaMoE 及其运行必需的源码和依赖，保留运行时 JIT。构建和模型接入方法见 [POD 使用指南](docs/megamoe-pod-inference.md)。下文介绍的完整算子源码仍在仓库中，其他算子不随此 wheel 发布。
+
 DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
 
 DeepGEMM Ascend provides a lightweight abstraction over the Ascend MAD (matrix multiply-add) primitives, hiding much of the complexity associated with fractal layouts, alignment constraints, address calculations, and verbose low-level parameters. This enables GEMM kernels to remain both concise and efficient. DeepGEMM Ascend makes extensive use of Ascend-specific optimization techniques, such as sparse data loading and coroutine-based pipelining, to approach the performance limits of the Ascend hardware. These implementations can also serve as references for extreme performance optimization on the Ascend platform.
@@ -26,15 +28,14 @@ DeepGEMM Ascend 代码轻量，并且在多种矩阵形状上能达到硬件极�
 - Torch NPU package `torch_npu`
 - Python 3.10 or higher
 - Compilers and standard libraries with C++20 `<format>` support
-- `tilelang`, used by the HC prenorm kernel (declared as a package dependency)
+- `tilelang`, used by the separate HC prenorm kernel in the full source tree; not needed by the POD wheel
 - `tree-sitter` and `tree-sitter-cpp`, used to generate Python type stubs when building from source
 
 ### Development
 
 ```bash
-# Submodule must be cloned
-git clone --recursive https://github.com/deepseek-ai/DeepGEMM-Ascend.git
-cd DeepGEMM-Ascend
+# Run in this checkout for source development
+git submodule update --init --recursive
 
 # Link some essential includes and build the C++ extension
 cat develop.sh
@@ -43,9 +44,7 @@ cat develop.sh
 
 ### Installation
 
-```bash
-pip install . --no-build-isolation
-```
+For the `deep_gemm_pod` wheel, build from this checkout and install it into the model worker's Python environment. See the [POD build and installation commands](docs/megamoe-pod-inference.md#pod-install).
 
 ## Interfaces
 
@@ -161,6 +160,8 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 ### MegaMoE
 
+推理模型可以从本分支安装 `deep_gemm_pod`，并保留已有的 `deep_gemm`。路由专家的 A8W4/A4W4 选择、mHC 输出和 LL Combine 配置见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
+
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
 | #Experts | Hidden | Intermediate | Tokens | Latency (us) | Computation (TFLOPS) | Memory bandwidth (GB/s) | Communication bandwidth (GB/s) |
@@ -173,6 +174,30 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 5120 | 2304 | 16384 | 9768.6 | 831.0 | 325.0 | 135.2 |
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
+
+#### 串接 mHC 和 MegaMoE
+
+共享专家始终读取 mHC 生成的 MXFP8 激活及其 scale。所有 rank 使用相同的路由激活格式，并在初始化时为该格式准备权重。
+
+```python
+import torch
+import deep_gemm_pod
+
+dtype = torch.int8 if use_mxfp4 else torch.float8_e4m3fn
+buf = deep_gemm_pod.SymmBuffer(group, experts, capacity, topk, hidden, intermediate,
+                               num_shared_experts=1, input_dtype=dtype)
+w1, w2 = buf.transform_weights(raw_w1, raw_w2)
+shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
+
+quant = buf.mhc_outputs(tokens, use_a4=use_mxfp4)
+deep_gemm_pod.mega_mhc(**mhc_args, **quant)
+buf.topk_idx[:tokens].copy_(expert_ids)
+buf.topk_weights[:tokens].copy_(routing_weights)
+deep_gemm_pod.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
+                               y_fp4=quant["y_fp4"])
+```
+
+`y_fp4=None` 时，路由专家走 A8W4。传入 FP4 输出时，mHC 一次生成两份激活，路由专家走 A4W4。FP8 为 `[T,H]`，打包 FP4 为 `[T,H/2]`，各自使用独立的行主序 `int16 [T,H/64]` scale。两份输出直接写入注册缓冲区。
 
 #### 在主节点一键测真实 EP64 MegaMoE
 
@@ -206,7 +231,6 @@ EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关�
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
-
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
 ```bash
@@ -231,14 +255,16 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
-当前采集使用 timer v8，支持离线解码 v4 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+当前采集使用 timer v9，支持离线解码 v4 和 v8 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
 
 ```bash
 git submodule update --init --recursive
-python -m pip install . --no-build-isolation
+# The source benchmark imports deep_gemm.testing from this checkout.
+bash develop.sh
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 export DG_JIT_CACHE_DIR=/absolute/version-specific/jit
 export TRACE_ROOT=/absolute/version-specific/traces

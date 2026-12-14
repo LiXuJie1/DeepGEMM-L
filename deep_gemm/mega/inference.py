@@ -1,4 +1,6 @@
+from collections import Counter
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal
 
 import torch
@@ -10,8 +12,26 @@ from .pod_union_policy import AUTO_WORKSPACE, has_urma_octets
 BLOCK_N = _C._mega_moe_block_n
 
 
+def _urma_rank_hosts(hosts):
+    counts = Counter(hosts)
+    if len(counts) == 1:
+        return [] if len(hosts) == 8 else None
+    if len(set(counts.values())) != 1:
+        return None
+    per_host = next(iter(counts.values()))
+    if per_host & (per_host - 1):
+        return None
+    ids = {host: index for index, host in enumerate(counts)}
+    return [ids[host] for host in hosts]
+
+
 class SymmBuffer:
     """Shared storage for MegaMoE UBMEM pull/push.
+
+    input_dtype selects routed weight preparation and intermediate tensor views.
+    Use torch.int8 for two packed MXFP4 E2M1 values per byte, or
+    torch.float8_e4m3fn for MXFP8. All ranks must select the same format.
+    Prepare weights from their original tensors with buffer.transform_weights().
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
 
@@ -24,6 +44,10 @@ class SymmBuffer:
     Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
     Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
     or 'v5' for bounded Combine lag with fixed M-blocks.
+    LL Combine uses prepared URMA channels; the supported EP64/EP32 Flash shape can select
+    MTE/URMA V0/URMA V5 inside the kernel from the maximum active token count.
+    Each root prepares channels collectively before graph capture.
+    Views share the root handle and its channels.
     All ranks must use the same mapping and mode. Views inherit both from their base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -37,10 +61,16 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, union_port_ids: Sequence[int] | None = None,
+                 *, input_dtype: torch.dtype | None = None,
+                 union_port_ids: Sequence[int] | None = None,
                  union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+        if input_dtype is None:
+            input_dtype = base.input_dtype if base is not None else torch.float8_e4m3fn
+        if input_dtype not in (torch.int8, torch.float8_e4m3fn):
+            raise ValueError('Expected packed MXFP4 int8 or float8_e4m3fn activations')
+        mma_type = 'fp4xfp4' if input_dtype == torch.int8 else 'fp8xfp4'
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -48,6 +78,7 @@ class SymmBuffer:
         self.hidden = hidden
         self.intermediate_hidden = intermediate_hidden
         self.num_shared_experts = num_shared_experts
+        self.input_dtype = input_dtype
         self.mma_type = mma_type
         self.activation = activation
 
@@ -80,6 +111,9 @@ class SymmBuffer:
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
 
+        if base is not None and (base.x is None or base.input_dtype != input_dtype):
+            raise ValueError("A view must use the activation dtype of its base buffer")
+
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
@@ -96,8 +130,16 @@ class SymmBuffer:
         (self.x, self.x_sf, self.topk_idx, self.topk_weights,
          self.shared_l1_acts, self.shared_l1_acts_sf, self.shared_l2_acts, self.shared_l2_acts_sf,
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
-         self._expert_recv_count) = slice_input_buffers(self.handle)
+         self._expert_recv_count, self.x_A4, self.x_A4_sf) = slice_input_buffers(self.handle)
+        self._combine_urma_rows = None if base is None else base._combine_urma_rows
         if base is None:
+            if group.size() in (8, 16, 32, 64):
+                # A kernel boot ID identifies the host even with per-container hostnames.
+                hosts = [None] * group.size()
+                dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
+                rank_hosts = _urma_rank_hosts(hosts)
+                if rank_hosts is not None:
+                    self._combine_urma_rows = self.handle.prepare_combine_urma(rank_hosts)
             torch.npu.synchronize()
             dist.barrier(group)
 
@@ -105,8 +147,9 @@ class SymmBuffer:
         """Drop this owner's references; views require another live owner of the allocation."""
         self.handle = None
         self.buffer = None
+        self._combine_urma_rows = None
         self.group = None
-        self.x = self.x_sf = None
+        self.x = self.x_sf = self.x_A4 = self.x_A4_sf = None
         self.topk_idx = self.topk_weights = None
         self.shared_l1_acts = self.shared_l1_acts_sf = None
         self.shared_l2_acts = self.shared_l2_acts_sf = None
@@ -125,18 +168,31 @@ class SymmBuffer:
         """
         assert self.handle is not None
         rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts)
+        self._combine_urma_rows = rows
         dist.barrier(self.group)
         return rows
+
+    def mhc_outputs(self, num_tokens: int, *, use_a4: bool = False):
+        """Row-major mHC outputs backed by this buffer. Forward y_fp4 as MegaMoE y_fp4."""
+        if not 0 <= num_tokens <= self.num_max_tokens_per_rank:
+            raise ValueError("num_tokens exceeds the symmetric buffer capacity")
+        return dict(y_fp8=self.x[:num_tokens], y_fp8_routed_sf=self.x_sf[:num_tokens],
+                    y_fp4=self.x_A4[:num_tokens] if use_a4 else None,
+                    y_routed_sf=self.x_A4_sf[:num_tokens] if use_a4 else None)
+
+    def transform_weights(self, l1_weights, l2_weights):
+        """Prepare routed or shared weights for the dtype of this buffer."""
+        return transform_weights_for_mega_moe(l1_weights, l2_weights, input_dtype=self.input_dtype)
 
     @property
     def num_bytes(self) -> int:
         return self.buffer.nbytes
 
 
-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
+def _transform_weight_nz(t: torch.Tensor, native_a4: bool) -> torch.Tensor:
     # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
+    num_packed_cols = 16 if t.dtype == torch.int8 and not native_a4 else 32
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -181,7 +237,7 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu', *, input_dtype: torch.dtype = torch.float8_e4m3fn
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
@@ -200,8 +256,11 @@ def transform_weights_for_mega_moe(
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
-    if l1_w.dtype == torch.int8:
+    if input_dtype not in (torch.int8, torch.float8_e4m3fn):
+        raise ValueError("Unsupported MegaMoE input dtype")
+    native_a4 = input_dtype == torch.int8
+    l1_w, l2_w = _transform_weight_nz(l1_w, native_a4), _transform_weight_nz(l2_w, native_a4)
+    if l1_w.dtype == torch.int8 and not native_a4:
         l1_sf = _scale_fp4_weight_sf(l1_sf)
         l2_sf = _scale_fp4_weight_sf(l2_sf)
     return (l1_w, l1_sf), (l2_w, l2_sf)
@@ -223,18 +282,26 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool | None = None,
-                     before_launch=None) -> None:
+                     before_launch=None,
+                     y_fp4: torch.Tensor | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
+
+    x and x_sf in sym_buffer contain MXFP8 activations and their scales.
+    Passing packed int8 y_fp4 selects routed A4W4. Populate sym_buffer.x_A4_sf
+    with its independent packed scales. Using sym_buffer.x_A4 avoids a copy.
+    Shared experts always consume x and x_sf. Prepare routed weights for the
+    selected mode and use the same mode on every rank.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
-    EP64 Flash LL selects Combine using the maximum active token count exchanged inside the kernel.
+    EP64/EP32 Flash LL selects Combine using the maximum active token count exchanged inside the kernel.
     Each rank retains its local y row count. Explicit False forces MTE.
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     Buffers configured with union_port_ids require explicit low_latency=True.
+    Other group sizes support non-LL only.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
     """
@@ -252,5 +319,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, before_launch, y_fp4,
+        combine_urma, sym_buffer._union_sync_mode
     )
