@@ -46,8 +46,10 @@ class SymmBuffer:
     or 'v5' for bounded Combine lag with fixed M-blocks.
     LL Combine uses prepared URMA channels; the supported EP64/EP32 Flash shape can select
     MTE/URMA V0/URMA V5 inside the kernel from the maximum active token count.
-    Each root prepares channels collectively before graph capture.
-    Views share the root handle and its channels.
+    Roots prepare URMA channels collectively by default on supported topologies.
+    For an MTE-only root, pass prepare_urma=False on every rank and combine_urma=False
+    at launch. This skips eager setup only; prepare channels before capturing URMA calls.
+    Views share the root handle and its channels regardless of prepare_urma.
     All ranks must use the same mapping and mode. Views inherit both from their base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -63,7 +65,8 @@ class SymmBuffer:
                  base: 'SymmBuffer | None' = None,
                  *, input_dtype: torch.dtype | None = None,
                  union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
+                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
+                 prepare_urma: bool = True):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         if input_dtype is None:
@@ -133,7 +136,7 @@ class SymmBuffer:
          self._expert_recv_count, self.x_A4, self.x_A4_sf) = slice_input_buffers(self.handle)
         self._combine_urma_rows = None if base is None else base._combine_urma_rows
         if base is None:
-            if group.size() in (8, 16, 32, 64):
+            if prepare_urma and group.size() in (8, 16, 32, 64):
                 # A kernel boot ID identifies the host even with per-container hostnames.
                 hosts = [None] * group.size()
                 dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)

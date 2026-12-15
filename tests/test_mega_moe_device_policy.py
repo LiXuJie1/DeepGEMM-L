@@ -18,7 +18,8 @@ def run(local_rank, args):
     options = {'combine_urma': True} if world == 32 else {}
     case = MegaMoECase(group, 5120, 2304, experts, 6, 1024, 1, with_baseline=False, routing='balanced')
     auto = case.buffer
-    ref = deep_gemm.SymmBuffer(group, experts, 1024, 6, 5120, 2304, num_shared_experts=1)
+    # Keep independent MTE scratch without creating a second set of URMA channels.
+    ref = deep_gemm.SymmBuffer(group, experts, 1024, 6, 5120, 2304, num_shared_experts=1, prepare_urma=False)
     try:
         # Rank zero stays empty. The maximum moves across hosts, including consecutive
         # changes of mode on the same allocation. The first call uses the official API.
@@ -42,7 +43,8 @@ def run(local_rank, args):
             case.create_inputs(tokens, seed_offset=step + 1)
             expected = case.run_fused(low_latency=True, combine_urma=False)
             violations = torch.tensor([observed != [maximum, backend], not torch.equal(y, expected),
-                                       not bool(torch.isfinite(y).all())], device=y.device, dtype=torch.int64)
+                                       not bool(torch.isfinite(y).all()), ref.handle._combine_urma_rows is not None],
+                                      device=y.device, dtype=torch.int64)
             totals = torch.stack((writes, remote)).long()
             dist.all_reduce(violations, group=group)
             dist.all_reduce(totals, group=group)

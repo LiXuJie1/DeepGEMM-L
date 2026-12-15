@@ -8,7 +8,9 @@ from io import StringIO
 from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal, Sequence
 import unittest
+from unittest.mock import Mock
 
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -30,6 +32,44 @@ class FlashCombinePolicyTests(unittest.TestCase):
         self.assertEqual(rank_hosts([42, 17] * 8), [0, 1] * 8)
         self.assertIsNone(rank_hosts(['local'] * 16))
         self.assertIsNone(rank_hosts([0] * 7 + [1] * 9))
+
+    def test_mte_reference_skips_urma_prepare(self):
+        path = TEST_DIR.parent / 'deep_gemm/mega/inference.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        tree.body = [node for node in tree.body if getattr(node, 'name', '') in ('_urma_rank_hosts', 'SymmBuffer')]
+        group = Mock()
+        group.rank.return_value, group.size.return_value = 17, 32
+        hosts = [rank // 8 for rank in range(32)]
+        dist, torch, native = Mock(), Mock(dtype=object), Mock()
+
+        def gather_hosts(out, local, group):
+            out[:] = hosts
+
+        dist.all_gather_object.side_effect = gather_hosts
+        native.SymmBuffer.side_effect = lambda *args: Mock(buffer=SimpleNamespace(nbytes=1024))
+        native.get_symm_buffer_size_for_mega_moe.return_value = (1024, lambda handle: (object(),) * 15)
+        scope = dict(Counter=Counter, Path=Mock(), Literal=Literal, Sequence=Sequence, torch=torch, dist=dist,
+                     _C=native, AUTO_WORKSPACE=policy.AUTO_WORKSPACE, has_urma_octets=lambda *_: True)
+        exec(compile(tree, str(path), 'exec'), scope)
+        Buffer = scope['SymmBuffer']
+        args = (group, 192, 1024, 6, 5120, 2304, 1)
+        auto = Buffer(*args)
+        ref = Buffer(*args, prepare_urma=False)
+        view = Buffer(*args, base=auto)
+
+        auto.handle.prepare_combine_urma.assert_called_once_with(hosts)
+        ref.handle.prepare_combine_urma.assert_not_called()
+        self.assertIsNone(ref._combine_urma_rows)
+        self.assertIs(view.handle, auto.handle)
+        self.assertIs(view._combine_urma_rows, auto._combine_urma_rows)
+        dist.all_gather_object.assert_called_once()
+        self.assertEqual(torch.npu.synchronize.call_count, 2)
+        self.assertEqual(dist.barrier.call_count, 2)
+
+        # Opting out of eager setup does not disable later collective preparation.
+        rows = ref.prepare_combine_urma(hosts)
+        ref.handle.prepare_combine_urma.assert_called_once_with(hosts)
+        self.assertIs(ref._combine_urma_rows, rows)
 
     def test_ll_matrix_reuses_one_v0_workspace(self):
         source = (TEST_DIR / 'test_mega_moe.py').read_text(encoding='utf-8')
